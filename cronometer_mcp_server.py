@@ -155,17 +155,23 @@ class CronoClient:
     def _v2(self, endpoint, **extra):
         payload = {"auth": self._auth_block(), **extra}
         r = http.post(f"{BASE_URL}/api/v2/{endpoint}", json=payload, headers=self._headers)
-        if r.status_code in (401, 403):
-            log.warning(f"{endpoint}: auth expired, re-logging in")
+        j = r.json() if r.status_code == 200 else {}
+        body_fail = isinstance(j, dict) and j.get("result") == "FAIL"
+        if r.status_code in (401, 403) or body_fail:
+            # Cronometer signals an expired/invalid session either via HTTP 401/403
+            # or via a 200 response with {"result": "FAIL", ...} — the API doesn't
+            # distinguish these consistently, so both are treated as "re-login and
+            # retry once" rather than failing outright on the body-level case.
+            log.warning(f"{endpoint}: auth expired ({j.get('error') if body_fail else r.status_code}), re-logging in")
             self._login()
             payload["auth"] = self._auth_block()
             r = http.post(f"{BASE_URL}/api/v2/{endpoint}", json=payload, headers=self._headers)
+            j = r.json() if r.status_code == 200 else {}
         if r.status_code == 200:
-            j = r.json()
             if isinstance(j, dict) and j.get("result") == "FAIL":
                 raise Exception(f"Cronometer API error: {j.get('error', 'unknown')}")
         r.raise_for_status()
-        return r.json() if r.status_code == 200 else {}
+        return j if r.status_code == 200 else {}
 
     def search_food(self, query: str, limit: int = 15):
         data = self._v2("find_food", query=query, tab="ALL", sources=["All"])
