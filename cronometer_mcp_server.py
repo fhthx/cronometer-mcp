@@ -90,9 +90,12 @@ class CronoClient:
                 self._headers = {"x-crono-session": self._token, "content-type": "application/json"}
                 log.info(f"Logged in: userId={self._user_id}")
                 today = _date_cls.today().isoformat()
-                # Also fetch diary for today via get_diary
+                # Also fetch diary for today via get_diary. _retry=False: a FAIL
+                # here must not trigger another _login() call — that call is
+                # already inside _login(), so retrying would recurse forever
+                # against a backend that keeps rejecting every data call.
                 try:
-                    diary_data = self._v2("get_diary", day=today)
+                    diary_data = self._v2("get_diary", day=today, _retry=False)
                     self._cache_api_diary(diary_data, today)
                 except Exception:
                     pass
@@ -152,16 +155,18 @@ class CronoClient:
             self._local_diary[day] = entries
             log.info(f"Cached {len(entries)} API entries for {day}")
 
-    def _v2(self, endpoint, **extra):
+    def _v2(self, endpoint, _retry=True, **extra):
         payload = {"auth": self._auth_block(), **extra}
         r = http.post(f"{BASE_URL}/api/v2/{endpoint}", json=payload, headers=self._headers)
         j = r.json() if r.status_code == 200 else {}
         body_fail = isinstance(j, dict) and j.get("result") == "FAIL"
-        if r.status_code in (401, 403) or body_fail:
+        if _retry and (r.status_code in (401, 403) or body_fail):
             # Cronometer signals an expired/invalid session either via HTTP 401/403
             # or via a 200 response with {"result": "FAIL", ...} — the API doesn't
             # distinguish these consistently, so both are treated as "re-login and
             # retry once" rather than failing outright on the body-level case.
+            # _retry=False (used by _login()'s own priming call) caps this at one
+            # level so a backend that always FAILs can't recurse forever.
             log.warning(f"{endpoint}: auth expired ({j.get('error') if body_fail else r.status_code}), re-logging in")
             self._login()
             payload["auth"] = self._auth_block()
